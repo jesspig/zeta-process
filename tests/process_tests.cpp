@@ -321,9 +321,35 @@ int scenario_timeout_cancel() {
 }
 
 int scenario_handle_leak() {
-  for (int i = 0; i < 2; ++i) {  // warm-up so CRT/library lazy handles settle
-    auto warm = spawn_helper("zp_exitcode", {"0"});
-    if (warm) { (void)warm.value().wait(); warm.value().close(); }
+  // Warm up every exercised path once before measuring: the PTY (ConPTY) and
+  // sleep/cancel paths lazily create handles (console subsystem, process
+  // snapshot machinery) that would otherwise be counted as growth by the
+  // first measured cycles. Same shapes as the loop bodies below.
+  {
+    auto warm = spawn_helper("zp_bigout", {"65536", "0"});
+    if (warm) {
+      zp::Process process(std::move(warm.value()));
+      (void)process.read_stdout_all();
+      (void)process.wait();
+    }
+  }
+  {
+    zp::PtyOptions options;
+    options.spawn.executable = helper("zp_pty_probe");
+    auto warm = zp::Process::spawn_pty(options);
+    if (warm) {
+      zp::Process process(std::move(warm.value()));
+      (void)accumulate_until(process, "READY", 10000);
+      (void)process.write_stdin("QUIT\r");
+      (void)process.wait(10000);
+    }
+  }
+  {
+    auto warm = spawn_helper("zp_sleep", {"30"});
+    if (warm) {
+      zp::Process process(std::move(warm.value()));
+      (void)process.cancel();
+    }
   }
   const std::int64_t baseline = handle_count();
   expect(baseline > 0, "baseline handle count readable");
