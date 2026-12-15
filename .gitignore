@@ -1,0 +1,43 @@
+# Build output
+/build/
+/build-*/
+/out/
+/install/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CMakeUserPresets.json
+compile_commands.json
+
+# Tests, coverage and fuzz output
+/Testing/
+/coverage/
+*.gcov
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+/fuzz-out/
+
+# Editors and operating systems
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Caches and temporary files
+/.cache/
+__pycache__/
+*.pyc
+*.tmp
+*.log
+
+# Third-party build trees inside submodules
+third_party/*/build/
+third_party/*/build-*/
