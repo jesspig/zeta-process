@@ -40,6 +40,70 @@ namespace {
 std::string errno_message(const char* what, int error_number) {
   return std::string(what) + ": " + std::strerror(error_number);
 }
+#if defined(__APPLE__)
+// macOS does not declare execvpe. Provide the same semantics locally:
+// a file containing '/' is executed directly; otherwise each PATH entry
+// (read from the supplied envp, defaulting to "/bin:/usr/bin") is tried
+// in order. The search continues past ENOENT, ENOTDIR, EACCES, ELOOP and
+// ENAMETOOLONG; a seen EACCES wins over the final errno, matching execvp
+// behavior. ENOEXEC falls back to running the file via /bin/sh, as execvp
+// does. Only reached on Apple platforms; elsewhere the system execvpe is
+// used and this function does not exist.
+int execvpe(const char* file, char* const argv[], char* const envp[]) {
+  if (file == nullptr || file[0] == '\0') {
+    errno = ENOENT;
+    return -1;
+  }
+  if (std::strchr(file, '/') != nullptr) {
+    return ::execve(file, argv, envp);
+  }
+  std::string path;
+  bool have_path = false;
+  if (envp != nullptr) {
+    for (char* const* entry = envp; *entry != nullptr; ++entry) {
+      if (std::strncmp(*entry, "PATH=", 5) == 0) {
+        path = *entry + 5;
+        have_path = true;
+        break;
+      }
+    }
+  }
+  if (!have_path) path = "/bin:/usr/bin";
+  bool saw_eacces = false;
+  int last_error = ENOENT;
+  std::size_t begin = 0;
+  for (;;) {
+    const std::size_t colon = path.find(':', begin);
+    const std::string dir = path.substr(
+        begin, colon == std::string::npos ? std::string::npos : colon - begin);
+    std::string candidate = dir.empty() ? std::string(file) : dir + "/" + file;
+    (void)::execve(candidate.c_str(), argv, envp);
+    const int saved = errno;
+    last_error = saved;
+    if (saved == EACCES) saw_eacces = true;
+    if (saved == ENOEXEC) {
+      std::vector<char*> shell_argv;
+      shell_argv.push_back(const_cast<char*>("/bin/sh"));
+      shell_argv.push_back(candidate.data());
+      for (std::size_t i = 1; argv != nullptr && argv[i] != nullptr; ++i) {
+        shell_argv.push_back(argv[i]);
+      }
+      shell_argv.push_back(nullptr);
+      (void)::execve("/bin/sh", shell_argv.data(), envp);
+      last_error = errno;
+      if (errno == EACCES) saw_eacces = true;
+    } else if (saved != ENOENT && saved != ENOTDIR && saved != EACCES &&
+               saved != ELOOP && saved != ENAMETOOLONG) {
+      errno = saved;
+      return -1;
+    }
+    if (colon == std::string::npos) break;
+    begin = colon + 1;
+  }
+  errno = saw_eacces ? EACCES : last_error;
+  return -1;
+}
+#endif
 
 void ignore_sigpipe_once() {
   static std::once_flag flag;
