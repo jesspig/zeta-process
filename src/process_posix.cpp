@@ -43,14 +43,14 @@ std::string errno_message(const char* what, int error_number) {
 
 void ignore_sigpipe_once() {
   static std::once_flag flag;
-  std::call_once(flag, [] { std::signal(SIGPIPE, SIG_IGN); });
+  std::call_once(flag, [] { ::signal(SIGPIPE, SIG_IGN); });
 }
 
 struct ExecVectors {
   std::vector<std::string> argv_storage;
-  std::vector<char*> argv = nullptr;
+  std::vector<char*> argv;
   std::vector<std::string> env_storage;
-  std::vector<char*> envp = nullptr;
+  std::vector<char*> envp;
 };
 
 // Build argv/envp in the parent (pre-fork) so the child only calls
