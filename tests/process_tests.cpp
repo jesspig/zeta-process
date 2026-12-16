@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -151,7 +152,7 @@ int scenario_spawn_failure() {
   expect(!bad2.ok(), "nonexistent working directory rejected");
   zp::SpawnOptions empty;
   auto bad3 = zp::Process::spawn_pipe(empty);
-  expect(!bad3.ok() && bad3.error().code == zp::ErrorCode::kInvalidArgument, "empty executable is invalid argument");
+  expect(!bad3.ok() && bad3.error().code == zp::ErrorCode::kEmptyCommand, "empty executable reports kEmptyCommand");
   return g_failures;
 }
 
@@ -316,6 +317,7 @@ int scenario_timeout_cancel() {
   expect(process.cancel().ok(), "cancel succeeds");
   const zp::WaitResult waited = process.wait(10000);
   expect(waited.status == zp::WaitStatus::kExited, "child reaped after cancel");
+  expect(!waited.exit_code.has_value(), "signal-terminated exit code is nullopt");
   expect(!process.running(), "not running after cancel");
   return g_failures;
 }
@@ -383,6 +385,30 @@ int scenario_handle_leak() {
   return g_failures;
 }
 
+int scenario_move_assign_watchdog() {
+  // Regression: move-assigning over a Process whose spawn watchdog thread
+  // is still running destroys the old Impl; that must stop/join the
+  // watchdog instead of terminating the process (std::thread destructor
+  // on a joinable thread calls std::terminate).
+  zp::SpawnOptions options;
+  options.executable = helper("zp_sleep");
+  options.arguments = {"30"};
+  options.timeout_ms = 60000;
+  auto first = zp::Process::spawn_pipe(options);
+  expect(first.ok(), "spawn first sleeper with watchdog");
+  if (!first) return g_failures;
+  zp::Process process(std::move(first.value()));
+  auto second = zp::Process::spawn_pipe(options);
+  expect(second.ok(), "spawn second sleeper with watchdog");
+  if (!second) return g_failures;
+  process = std::move(second.value());  // destroys first Impl (watchdog live)
+  expect(process.running(), "assigned process running after move-assign");
+  expect(process.cancel(5000).ok(), "cancel assigned process");
+  const zp::WaitResult waited = process.wait(10000);
+  expect(waited.status == zp::WaitStatus::kExited, "assigned process reaped");
+  return g_failures;
+}
+
 int scenario_idempotent_release() {
   auto spawned = spawn_helper("zp_exitcode", {"9"});
   expect(spawned.ok(), "spawn for release test");
@@ -411,6 +437,277 @@ int scenario_idempotent_release() {
   return g_failures;
 }
 
+
+void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value);
+#else
+  setenv(name, value, 1);
+#endif
+}
+
+void unset_env_var(const char* name) {
+#if defined(_WIN32)
+  _putenv_s(name, "");  // scenario sets it empty at cleanup; process exits right after
+#else
+  unsetenv(name);
+#endif
+}
+
+std::map<std::string, std::string> parse_env_probe(const std::string& output) {
+  std::map<std::string, std::string> result;
+  std::size_t begin = 0;
+  while (begin < output.size()) {
+    const std::size_t nl = output.find('\n', begin);
+    std::string line = output.substr(begin, nl == std::string::npos ? std::string::npos : nl - begin);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const std::size_t eq = line.find('=');
+    if (eq != std::string::npos) result[line.substr(0, eq)] = line.substr(eq + 1);
+    if (nl == std::string::npos) break;
+    begin = nl + 1;
+  }
+  return result;
+}
+
+int scenario_env_filter() {
+  set_env_var("ZP_SECRET", "topsecret");
+  auto probe = [&](zp::SpawnOptions options, const std::vector<std::string>& names) {
+    options.executable = helper("zp_envprobe");
+    options.arguments = names;
+    auto spawned = zp::Process::spawn_pipe(options);
+    if (!spawned) return std::map<std::string, std::string>{{"__spawn_error__", spawned.error().message}};
+    zp::Process process(std::move(spawned.value()));
+    const std::string out = process.read_stdout_all();
+    (void)process.wait(10000);
+    return parse_env_probe(out);
+  };
+  {
+    const auto env = probe(zp::SpawnOptions{}, {"ZP_SECRET", "PATH"});
+    expect(env.count("ZP_SECRET") && env.at("ZP_SECRET") == "<unset>", "default env: parent secret not inherited");
+    expect(env.count("PATH") && env.at("PATH") == "<unset>", "default env: PATH not inherited");
+  }
+  {
+    zp::SpawnOptions o;
+    o.environment = {{"ZP_SECRET", "x"}, {"PATH", "/custom"}};
+    const auto env = probe(o, {"ZP_SECRET", "PATH"});
+    expect(env.at("ZP_SECRET") == "<unset>", "non-allowlisted key filtered out");
+    expect(env.at("PATH") == "/custom", "allowlisted PATH passes through");
+  }
+  {
+    zp::SpawnOptions o;
+    o.environment = {{"path", "/lower"}};
+    const auto env = probe(o, {"path"});
+    expect(env.at("path") == "/lower", "lowercase path matches allowlist case-insensitively");
+  }
+  {
+    zp::SpawnOptions o;
+    o.environment = {{"PATH", "/x"}};
+    o.environment_remove = {"PATH"};
+    const auto env = probe(o, {"PATH"});
+    expect(env.at("PATH") == "<unset>", "environment_remove deletes PATH");
+  }
+  {
+    zp::SpawnOptions o;
+    o.environment = {{"PATH", "/x"}};
+    o.environment_remove = {"path"};
+    const auto env = probe(o, {"PATH"});
+#if defined(_WIN32)
+    expect(env.at("PATH") == "<unset>", "Windows removal is case-insensitive");
+#else
+    expect(env.at("PATH") == "/x", "POSIX removal is case-exact");
+#endif
+  }
+  {
+    zp::SpawnOptions o;
+    o.environment = {{"HOME", "/tmp/zphome"}, {"LC_ALL", "C.UTF-8"}, {"TMPDIR", "/tmp/ztmp"}};
+    const auto env = probe(o, {"HOME", "LC_ALL", "TMPDIR"});
+    expect(env.at("HOME") == "<unset>", "HOME is not on the allowlist");
+    expect(env.at("LC_ALL") == "C.UTF-8", "allowlisted LC_ALL passes through");
+    expect(env.at("TMPDIR") == "/tmp/ztmp", "allowlisted TMPDIR passes through");
+  }
+  {
+    zp::SpawnOptions o;
+    o.inherit_full_environment = true;
+    const auto env = probe(o, {"ZP_SECRET"});
+    expect(env.at("ZP_SECRET") == "topsecret", "inherit opt-in carries parent env");
+  }
+  {
+    zp::SpawnOptions o;
+    o.inherit_full_environment = true;
+    o.environment_remove = {"ZP_SECRET"};
+    const auto env = probe(o, {"ZP_SECRET"});
+    expect(env.at("ZP_SECRET") == "<unset>", "inherit opt-in honors removal");
+  }
+  unset_env_var("ZP_SECRET");
+  return g_failures;
+}
+
+int scenario_spawn_timeout() {
+  for (const zp::Signal signal : {zp::Signal::kKill, zp::Signal::kTerminate}) {
+    zp::SpawnOptions options;
+    options.executable = helper("zp_sleep");
+    options.arguments = {"30"};
+    options.timeout_ms = 400;
+    options.kill_signal = signal;
+    auto spawned = zp::Process::spawn_pipe(options);
+    expect(spawned.ok(), "spawn sleeper with spawn timeout");
+    if (!spawned) continue;
+    zp::Process process(std::move(spawned.value()));
+    const auto started = std::chrono::steady_clock::now();
+    const zp::WaitResult waited = process.wait(10000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    expect(waited.status == zp::WaitStatus::kExited, "spawn timeout terminates child into exited");
+    expect(!waited.exit_code.has_value(), "signal-terminated exit code is nullopt");
+    expect(elapsed >= 250 && elapsed < 8000, "child killed around the spawn timeout");
+    expect(!process.running(), "not running after spawn timeout");
+  }
+  return g_failures;
+}
+
+int scenario_kill_single() {
+  auto spawned = spawn_helper("zp_tree", {helper("zp_sleep"), "60", "60"});
+  expect(spawned.ok(), "spawn zp_tree for single kill");
+  if (!spawned) return g_failures;
+  zp::Process process(std::move(spawned.value()));
+  const std::string banner = accumulate_until(process, "GC ", 10000);
+  const std::size_t pos = banner.find("GC ");
+  const std::int64_t grandchild = pos == std::string::npos ? -1 : std::atoll(banner.c_str() + pos + 3);
+  expect(grandchild > 0, "grandchild pid announced");
+  expect(process.kill(zp::Signal::kKill).ok(), "single-process kill succeeds");
+  const zp::WaitResult waited = process.wait(10000);
+  expect(waited.status == zp::WaitStatus::kExited && !waited.exit_code.has_value(),
+         "killed root reports nullopt exit code");
+  expect(pid_alive(grandchild), "grandchild survives single-process kill");
+#if defined(_WIN32)
+  if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(grandchild))) {
+    TerminateProcess(h, 1);
+    CloseHandle(h);
+  }
+#else
+  (void)::kill(static_cast<pid_t>(grandchild), SIGKILL);
+#endif
+  expect(wait_pid_dead(grandchild, 10000), "grandchild cleaned up after single-kill test");
+  return g_failures;
+}
+
+int scenario_running_then_wait() {
+  auto spawned = spawn_helper("zp_exitcode", {"7"});
+  expect(spawned.ok(), "spawn short-lived child");
+  if (!spawned) return g_failures;
+  zp::Process process(std::move(spawned.value()));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  expect(!process.running(), "running() reports exited after natural exit");
+  const zp::WaitResult waited = process.wait(5000);
+  expect(waited.status == zp::WaitStatus::kExited, "wait after running() reaps normally (no hang)");
+  expect(waited.exit_code == 7, "exit code preserved across running() probe");
+  return g_failures;
+}
+
+int scenario_stdio_ignore() {
+  {
+    zp::SpawnOptions o;
+    o.executable = helper("zp_bigout");
+    o.arguments = {"1048576", "3"};
+    o.ignore_stdout = true;
+    auto spawned = zp::Process::spawn_pipe(o);
+    expect(spawned.ok(), "spawn with ignore_stdout");
+    if (spawned) {
+      zp::Process process(std::move(spawned.value()));
+      std::string chunk;
+      expect(process.read_stdout(chunk) == zp::ReadStatus::kEof, "ignored stdout reads EOF immediately");
+      expect(process.wait(10000).exit_code == 3, "child writing to ignored stdout exits 3");
+    }
+  }
+  {
+    zp::SpawnOptions o;
+    o.executable = helper("zp_bigout");
+    o.arguments = {"65536", "4", "err"};
+    o.ignore_stderr = true;
+    auto spawned = zp::Process::spawn_pipe(o);
+    expect(spawned.ok(), "spawn with ignore_stderr");
+    if (spawned) {
+      zp::Process process(std::move(spawned.value()));
+      std::string chunk;
+      expect(process.read_stderr(chunk) == zp::ReadStatus::kEof, "ignored stderr reads EOF immediately");
+      expect(process.wait(10000).exit_code == 4, "child writing to ignored stderr exits 4");
+    }
+  }
+  {
+    zp::SpawnOptions o;
+    o.executable = helper("zp_echo");
+    o.ignore_stdin = true;
+    auto spawned = zp::Process::spawn_pipe(o);
+    expect(spawned.ok(), "spawn with ignore_stdin");
+    if (spawned) {
+      zp::Process process(std::move(spawned.value()));
+      expect(process.write_stdin("abc").ok(), "write to ignored stdin silently dropped");
+      const zp::WaitResult waited = process.wait(10000);
+      expect(waited.status == zp::WaitStatus::kExited && waited.exit_code == 0,
+             "ignored stdin delivers immediate EOF to child");
+    }
+  }
+  {
+    auto spawned = spawn_helper("zp_echo", {});
+    expect(spawned.ok(), "spawn echo for write-after-close");
+    if (spawned) {
+      zp::Process process(std::move(spawned.value()));
+      expect(process.close_stdin().ok(), "close stdin");
+      expect(process.write_stdin("x").ok(), "write after close silently dropped");
+      expect(process.wait(10000).exit_code == 0, "echo exits after stdin close");
+    }
+  }
+  return g_failures;
+}
+
+std::pair<std::int64_t, std::int64_t> probe_pgid(std::optional<bool> detached) {
+  zp::SpawnOptions o;
+  o.executable = helper("zp_pgid");
+  o.detached = detached;
+  auto spawned = zp::Process::spawn_pipe(o);
+  if (!spawned) return {-1, -1};
+  zp::Process process(std::move(spawned.value()));
+  const std::string out = process.read_stdout_all();
+  (void)process.wait(10000);
+  std::int64_t pid = -1, pgid = -1;
+  const std::size_t ppos = out.find("PID ");
+  if (ppos != std::string::npos) pid = std::atoll(out.c_str() + ppos + 4);
+  const std::size_t gpos = out.find("PGID ");
+  if (gpos != std::string::npos) pgid = std::atoll(out.c_str() + gpos + 5);
+  return {pid, pgid};
+}
+
+int scenario_detached_option() {
+#if defined(_WIN32)
+  {
+    const auto result = probe_pgid(true);
+    expect(result.first > 0, "detached=true spawns on Windows (new process group)");
+  }
+  {
+    const auto result = probe_pgid(false);
+    expect(result.first > 0, "detached=false spawns on Windows");
+  }
+#else
+  const std::int64_t self_pgid = static_cast<std::int64_t>(getpgid(0));
+  {
+    const auto result = probe_pgid(std::nullopt);
+    expect(result.first > 0 && result.second == result.first,
+           "POSIX default detached: child in own process group");
+  }
+  {
+    const auto result = probe_pgid(true);
+    expect(result.first > 0 && result.second == result.first,
+           "detached=true creates own process group");
+  }
+  {
+    const auto result = probe_pgid(false);
+    expect(result.first > 0 && result.second == self_pgid,
+           "detached=false stays in parent process group");
+  }
+#endif
+  return g_failures;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -432,6 +729,13 @@ int main(int argc, char** argv) {
       {"timeout_cancel", scenario_timeout_cancel},
       {"handle_leak", scenario_handle_leak},
       {"idempotent_release", scenario_idempotent_release},
+      {"env_filter", scenario_env_filter},
+      {"spawn_timeout", scenario_spawn_timeout},
+      {"kill_single", scenario_kill_single},
+      {"running_then_wait", scenario_running_then_wait},
+      {"stdio_ignore", scenario_stdio_ignore},
+      {"detached_option", scenario_detached_option},
+      {"move_assign_watchdog", scenario_move_assign_watchdog},
   };
   for (const Case& c : cases) {
     if (scenario == c.name) {

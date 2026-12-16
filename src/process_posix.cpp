@@ -119,21 +119,16 @@ struct ExecVectors {
 
 // Build argv/envp in the parent (pre-fork) so the child only calls
 // async-signal-safe functions between fork and exec.
-bool build_exec_vectors(const SpawnOptions& options, ExecVectors& out) {
+bool build_exec_vectors(const SpawnOptions& options,
+                        const std::vector<std::pair<std::string, std::string>>& effective_env,
+                        ExecVectors& out) {
   out.argv_storage.push_back(options.executable);
   for (const std::string& arg : options.arguments) out.argv_storage.push_back(arg);
   out.argv.reserve(out.argv_storage.size() + 1);
   for (std::string& item : out.argv_storage) out.argv.push_back(item.data());
   out.argv.push_back(nullptr);
-  std::map<std::string, std::string> env;
-  for (char** item = environ; item != nullptr && *item != nullptr; ++item) {
-    const std::string entry(*item);
-    const std::size_t eq = entry.find('=');
-    if (eq != std::string::npos) env[entry.substr(0, eq)] = entry.substr(eq + 1);
-  }
-  for (const auto& [key, value] : options.environment) env[key] = value;
-  out.env_storage.reserve(env.size());
-  for (const auto& [key, value] : env) out.env_storage.push_back(key + "=" + value);
+  out.env_storage.reserve(effective_env.size());
+  for (const auto& [key, value] : effective_env) out.env_storage.push_back(key + "=" + value);
   out.envp.reserve(out.env_storage.size() + 1);
   for (std::string& item : out.env_storage) out.envp.push_back(item.data());
   out.envp.push_back(nullptr);
@@ -183,9 +178,15 @@ bool reap_if_exited(ProcessImpl& impl, bool blocking) {
   const pid_t result = waitpid(impl.platform.pid, &status, blocking ? 0 : WNOHANG);
   if (result <= 0) return false;
   impl.reaped = true;
-  if (WIFEXITED(status)) impl.exit_code = WEXITSTATUS(status);
-  else if (WIFSIGNALED(status)) impl.exit_code = 128 + WTERMSIG(status);
-  else impl.exit_code = status;
+  if (WIFEXITED(status)) {
+    impl.exit_code = WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
+    impl.exit_code = std::nullopt;
+    impl.signaled = true;
+    impl.terminating_signal = WTERMSIG(status);
+  } else {
+    impl.exit_code = status;
+  }
   return true;
 }
 
@@ -259,10 +260,66 @@ Pump::ReadFn make_pump_reader(const Platform& platform, StreamKind kind) {
   };
 }
 
+std::vector<std::pair<std::string, std::string>> platform_parent_environment() {
+  std::vector<std::pair<std::string, std::string>> result;
+  for (char** item = environ; item != nullptr && *item != nullptr; ++item) {
+    const std::string entry(*item);
+    const std::size_t eq = entry.find('=');
+    if (eq != std::string::npos && eq > 0) {
+      result.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+    }
+  }
+  return result;
+}
+
+Error platform_kill_single(ProcessImpl& impl, Signal signal) {
+  if (impl.reaped) return Error{};
+  if (impl.platform.pid <= 0) return make_error(ErrorCode::kTerminateFailed, "no live child");
+  if (reap_if_exited(impl, false)) return Error{};
+  const int sig = signal == Signal::kTerminate ? SIGTERM : SIGKILL;
+  if (::kill(impl.platform.pid, sig) != 0 && errno != ESRCH) {
+    return make_error(ErrorCode::kTerminateFailed, errno_message("kill failed", errno));
+  }
+  if (signal == Signal::kTerminate) {
+    // SIGTERM can be caught or ignored; bound the reap wait instead of
+    // hanging forever (SIGKILL below cannot be caught).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (!reap_if_exited(impl, false)) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return make_error(ErrorCode::kTimeout, "child did not exit after SIGTERM");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return Error{};
+  }
+  if (!reap_if_exited(impl, true)) {
+    return make_error(ErrorCode::kTerminateFailed, "child did not exit after kill");
+  }
+  return Error{};
+}
+
+Error platform_cancel_graceful(ProcessImpl& impl, int grace_ms) {
+  if (impl.reaped) return Error{};
+  if (impl.platform.pid <= 0) return make_error(ErrorCode::kTerminateFailed, "no live child");
+  if (reap_if_exited(impl, false)) return Error{};
+  impl.signaled = true;
+  if (::kill(-impl.platform.pid, SIGTERM) != 0 && errno == ESRCH) {
+    (void)::kill(impl.platform.pid, SIGTERM);
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(grace_ms);
+  while (!reap_if_exited(impl, false)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return make_error(ErrorCode::kTimeout, "process did not exit within the cancel grace period");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return Error{};
+}
+
 Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
   ignore_sigpipe_once();
   ExecVectors vectors;
-  build_exec_vectors(options, vectors);
+  build_exec_vectors(options, impl.effective_env, vectors);
   int stdin_pipe[2] = {-1, -1};
   int stdout_pipe[2] = {-1, -1};
   int stderr_pipe[2] = {-1, -1};
@@ -280,13 +337,43 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
     const int saved = errno; cleanup();
     return make_error(ErrorCode::kSpawnFailed, errno_message("pipe failed", saved));
   }
+  // Ignored streams connect the child end to /dev/null; the parent keeps
+  // no fd for them (-1 in the pair slots below).
+  auto open_null_or_fail = [&](int flags, int& fd) -> bool {
+    fd = open("/dev/null", flags);
+    return fd >= 0;
+  };
+  if (options.ignore_stdin) {
+    close(stdin_pipe[0]); close(stdin_pipe[1]);
+    stdin_pipe[0] = stdin_pipe[1] = -1;
+    if (!open_null_or_fail(O_RDONLY, stdin_pipe[0])) {
+      const int saved = errno; cleanup();
+      return make_error(ErrorCode::kSpawnFailed, errno_message("open /dev/null failed", saved));
+    }
+  }
+  if (options.ignore_stdout) {
+    close(stdout_pipe[0]); close(stdout_pipe[1]);
+    stdout_pipe[0] = stdout_pipe[1] = -1;
+    if (!open_null_or_fail(O_WRONLY, stdout_pipe[1])) {
+      const int saved = errno; cleanup();
+      return make_error(ErrorCode::kSpawnFailed, errno_message("open /dev/null failed", saved));
+    }
+  }
+  if (!options.merge_stderr_to_stdout && options.ignore_stderr) {
+    close(stderr_pipe[0]); close(stderr_pipe[1]);
+    stderr_pipe[0] = stderr_pipe[1] = -1;
+    if (!open_null_or_fail(O_WRONLY, stderr_pipe[1])) {
+      const int saved = errno; cleanup();
+      return make_error(ErrorCode::kSpawnFailed, errno_message("open /dev/null failed", saved));
+    }
+  }
   const pid_t pid = fork();
   if (pid < 0) {
     const int saved = errno; cleanup();
     return make_error(ErrorCode::kSpawnFailed, errno_message("fork failed", saved));
   }
   if (pid == 0) {
-    (void)setpgid(0, 0);
+    if (options.detached.value_or(true)) (void)setpgid(0, 0);
     if (dup2(stdin_pipe[0], STDIN_FILENO) < 0 || dup2(stdout_pipe[1], STDOUT_FILENO) < 0 ||
         dup2(options.merge_stderr_to_stdout ? stdout_pipe[1] : stderr_pipe[1], STDERR_FILENO) < 0) {
       const int saved = errno;
@@ -304,7 +391,7 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
   }
   impl.platform.pid = pid;
   impl.pid = static_cast<std::int64_t>(pid);
-  (void)setpgid(pid, pid);
+  if (options.detached.value_or(true)) (void)setpgid(pid, pid);
   close(stdin_pipe[0]); close(stdout_pipe[1]);
   if (!options.merge_stderr_to_stdout) close(stderr_pipe[1]);
   close(error_pipe[1]);
@@ -328,7 +415,7 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
 Error platform_spawn_pty(ProcessImpl& impl, const PtyOptions& options) {
   ignore_sigpipe_once();
   ExecVectors vectors;
-  build_exec_vectors(options.spawn, vectors);
+  build_exec_vectors(options.spawn, impl.effective_env, vectors);
   int error_pipe[2] = {-1, -1};
   if (make_exec_error_pipe(error_pipe) != 0) {
     return make_error(ErrorCode::kPtyUnavailable, errno_message("pipe failed", errno));
@@ -373,8 +460,13 @@ Error platform_spawn_pty(ProcessImpl& impl, const PtyOptions& options) {
 
 bool platform_running(const ProcessImpl& impl) {
   if (impl.platform.pid <= 0) return false;
-  int status = 0;
-  return waitpid(impl.platform.pid, &status, WNOHANG) == 0;
+  // WNOWAIT peeks at the exit event without reaping it: the status stays
+  // available for reap_if_exited(), so probing can never lose the exit
+  // state (a reaping probe followed by wait() would hang forever).
+  siginfo_t info{};
+  const int rc = waitid(P_PID, static_cast<id_t>(impl.platform.pid), &info,
+                        WEXITED | WNOHANG | WNOWAIT);
+  return rc == 0 && info.si_pid == 0;
 }
 
 WaitResult platform_wait(ProcessImpl& impl, int timeout_ms) {
@@ -382,6 +474,7 @@ WaitResult platform_wait(ProcessImpl& impl, int timeout_ms) {
   if (impl.reaped) {
     result.status = WaitStatus::kExited;
     result.exit_code = impl.exit_code;
+    result.terminating_signal = impl.terminating_signal;
     return result;
   }
   const auto deadline = timeout_ms < 0
@@ -398,6 +491,7 @@ WaitResult platform_wait(ProcessImpl& impl, int timeout_ms) {
   }
   result.status = WaitStatus::kExited;
   result.exit_code = impl.exit_code;
+  result.terminating_signal = impl.terminating_signal;
   return result;
 }
 
@@ -437,6 +531,7 @@ Error platform_write_stdin(ProcessImpl& impl, std::string_view bytes) {
     const ssize_t n = write(fd, bytes.data() + offset, bytes.size() - offset);
     if (n < 0) {
       if (errno == EINTR) continue;
+      if (errno == EPIPE) return Error{};  // child gone: drop silently
       return make_error(ErrorCode::kIoFailed, errno_message("write failed", errno));
     }
     offset += static_cast<std::size_t>(n);
@@ -445,10 +540,17 @@ Error platform_write_stdin(ProcessImpl& impl, std::string_view bytes) {
 }
 
 void platform_close_stdin(ProcessImpl& impl) {
-  // PTY sessions have no separate stdin fd to close on POSIX: the master
-  // fd serves both directions and must stay open until release. Closing
-  // the session is done by terminate/release instead (see differences).
-  if (!impl.is_pty) close_fd(impl.platform.stdin_fd);
+  if (impl.is_pty) {
+    // No separate stdin fd exists on a PTY master; deliver VEOF (Ctrl-D)
+    // so a cooked-mode reader sees end-of-input. In raw mode this byte is
+    // ordinary data (registered difference, docs/platform-differences.md).
+    if (impl.platform.master_fd >= 0) {
+      const char eof_char = 4;
+      (void)!write(impl.platform.master_fd, &eof_char, 1);
+    }
+    return;
+  }
+  close_fd(impl.platform.stdin_fd);
 }
 
 void platform_dispose_streams(ProcessImpl&) {}
