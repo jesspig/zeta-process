@@ -4,6 +4,7 @@
 // and the platform_* functions; everything else (pumps, lifetime) is
 // common code so both backends share one release path.
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +34,10 @@ namespace zeta::process {
 // Bounded reader pump: one thread per stream performing blocking reads and
 // queueing chunks. When the queue holds `capacity` bytes the pump blocks
 // before pushing more, so a fast child is throttled by the OS pipe instead
-// of growing parent memory without bound (backpressure, FR-02/T-03).
+// of growing parent memory without bound (backpressure, FR-02/T-03). The
+// bound is soft at chunk granularity: a queue drained to empty always
+// accepts the next chunk, so the effective bound is max(capacity, one
+// read chunk) — see the public backpressure contract.
 // The read callback returns false at end-of-stream; it reports a fatal
 // read error through its second argument and returns false as well, which
 // the pump records and surfaces via last_error().
@@ -52,7 +56,9 @@ class Pump {
   // EOF, which the owner guarantees by closing the child side / PTY first
   // (see Process::close()). Safe to call more than once.
   void stop_and_join() {
-    if (thread_.joinable()) thread_.join();
+    if (thread_.joinable()) {
+      try { thread_.join(); } catch (...) {}  // never throw out of a destructor path
+    }
   }
 
   ReadStatus pop(std::string& chunk, int timeout_ms) {
@@ -151,15 +157,25 @@ enum class StreamKind { kStdout, kStderr };
 Pump::ReadFn make_pump_reader(const Platform& platform, StreamKind kind);
 
 struct ProcessImpl {
+  ~ProcessImpl();  // stops the watchdog and reaps; defined in process.cpp
   bool is_pty = false;
   std::int64_t pid = 0;
   std::size_t stream_capacity = 1u << 20;
   std::unique_ptr<Pump> stdout_pump;
   std::unique_ptr<Pump> stderr_pump;  // null when merged or PTY
   bool reaped = false;
-  int exit_code = 0;
+  std::optional<int> exit_code;
+  bool signaled = false;  // terminated by kill/cancel/timeout (no exit code)
+  int terminating_signal = 0;
   bool released = false;
   bool stdin_closed = false;
+  bool stdin_ignored = false;
+  // Effective environment resolved by the common layer at spawn time;
+  // platform backends build their env block/envp from exactly this set.
+  std::vector<std::pair<std::string, std::string>> effective_env;
+  Signal kill_signal = Signal::kKill;
+  std::atomic<bool> watchdog_stop{false};
+  std::thread watchdog;
   mutable std::mutex stdin_mutex;
   Platform platform;
 };
@@ -172,6 +188,9 @@ Error platform_spawn_pty(ProcessImpl& impl, const PtyOptions& options);
 bool platform_running(const ProcessImpl& impl);
 WaitResult platform_wait(ProcessImpl& impl, int timeout_ms);
 Error platform_terminate_tree(ProcessImpl& impl);
+Error platform_kill_single(ProcessImpl& impl, Signal signal);
+Error platform_cancel_graceful(ProcessImpl& impl, int grace_ms);
+std::vector<std::pair<std::string, std::string>> platform_parent_environment();
 Error platform_resize_pty(ProcessImpl& impl, std::uint16_t columns, std::uint16_t rows);
 Error platform_write_stdin(ProcessImpl& impl, std::string_view bytes);
 void platform_close_stdin(ProcessImpl& impl);

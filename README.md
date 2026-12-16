@@ -42,7 +42,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-测试场景（每个场景一个 ctest 用例）：`exit_code`、`spawn_failure`、`big_output`、`big_output_stderr`、`bidirectional`（背压下双向 1 MiB）、`pty_echo_resize`、`kill_tree`、`timeout_cancel`、`handle_leak`（30 轮循环句柄计数）、`idempotent_release`。平台差异登记见 `docs/platform-differences.md`。
+测试场景（每个场景一个 ctest 用例）：`exit_code`、`spawn_failure`、`big_output`、`big_output_stderr`、`bidirectional`（背压下双向 1 MiB）、`pty_echo_resize`、`kill_tree`、`timeout_cancel`、`handle_leak`（30 轮循环句柄计数）、`idempotent_release`、`env_filter`（默认空环境+十键白名单+删除键+全继承 opt-in）、`spawn_timeout`、`kill_single`、`running_then_wait`、`stdio_ignore`、`detached_option`、`move_assign_watchdog`。平台差异登记见 `docs/platform-differences.md`。
 
 - 跑单个测试：`ctest --test-dir build -R <pattern>`
 - 质量门：测试计数棘轮（只增不减、零未登记跳过）、ASan/UBSan 构建常绿。

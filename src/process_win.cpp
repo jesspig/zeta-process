@@ -65,49 +65,36 @@ bool build_command_line(const SpawnOptions& options, std::wstring& command_line)
   return true;
 }
 
-std::wstring upper_key(std::wstring_view key) {
-  std::wstring out(key);
-  for (wchar_t& ch : out) ch = static_cast<wchar_t>(std::towupper(ch));
-  return out;
+bool wide_to_utf8(const std::wstring& input, std::string& output) {
+  if (input.empty()) { output.clear(); return true; }
+  const int size = WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
+  if (size <= 0) return false;
+  output.assign(static_cast<std::size_t>(size), '\0');
+  const int written = WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), output.data(), size, nullptr, nullptr);
+  return written == size;
 }
 
-// Build a full environment block: inherited entries with overrides applied
-// on top (case-insensitive key match, like the OS itself).
+// Build an environment block containing exactly the resolved entries
+// (resolution happens in the common layer; see SpawnOptions).
 std::unique_ptr<wchar_t[]> build_environment_block(
-    const std::vector<std::pair<std::string, std::string>>& overrides, bool& ok) {
+    const std::vector<std::pair<std::string, std::string>>& entries, bool& ok) {
   ok = false;
-  std::vector<std::wstring> entries;
-  std::map<std::wstring, std::size_t> index_by_upper_key;
-  if (LPWCH raw = GetEnvironmentStringsW(); raw != nullptr) {
-    for (const wchar_t* p = raw; *p != L'\0';) {
-      const std::wstring entry(p);
-      const std::size_t eq = entry.find(L'=');
-      if (eq != std::wstring::npos && eq > 0) {
-        index_by_upper_key[upper_key(std::wstring_view(entry).substr(0, eq))] = entries.size();
-      }
-      entries.push_back(entry);
-      p += entry.size() + 1;
-    }
-    FreeEnvironmentStringsW(raw);
-  }
-  for (const auto& [key, value] : overrides) {
+  std::vector<std::wstring> wide_entries;
+  for (const auto& [key, value] : entries) {
+    if (key.empty()) continue;
     std::wstring wkey, wvalue;
     if (!utf8_to_wide(key, wkey) || !utf8_to_wide(value, wvalue)) return nullptr;
-    const std::wstring entry = wkey + L"=" + wvalue;
-    const std::wstring upper = upper_key(wkey);
-    const auto it = index_by_upper_key.find(upper);
-    if (it != index_by_upper_key.end()) {
-      entries[it->second] = entry;
-    } else {
-      index_by_upper_key[upper] = entries.size();
-      entries.push_back(entry);
-    }
+    wide_entries.push_back(wkey + L"=" + wvalue);
   }
+  // CreateProcessW requires the block to end with an empty string; an
+  // all-empty block therefore needs two NULs (empirically, a single NUL
+  // is rejected with ERROR_INVALID_PARAMETER).
+  if (wide_entries.empty()) wide_entries.push_back(L"");
   std::size_t total = 1;
-  for (const std::wstring& entry : entries) total += entry.size() + 1;
+  for (const std::wstring& entry : wide_entries) total += entry.size() + 1;
   auto block = std::make_unique<wchar_t[]>(total);
   wchar_t* cursor = block.get();
-  for (const std::wstring& entry : entries) {
+  for (const std::wstring& entry : wide_entries) {
     std::copy(entry.begin(), entry.end(), cursor);
     cursor += entry.size();
     *cursor++ = L'\0';
@@ -163,11 +150,30 @@ bool reap_if_exited(ProcessImpl& impl, DWORD wait_ms) {
   DWORD code = 0;
   if (GetExitCodeProcess(impl.platform.process, &code) == FALSE) code = 0;
   impl.reaped = true;
-  impl.exit_code = static_cast<int>(code);
+  impl.exit_code = impl.signaled ? std::nullopt : std::optional<int>(static_cast<int>(code));
   return true;
 }
 
 }  // namespace
+
+std::vector<std::pair<std::string, std::string>> platform_parent_environment() {
+  std::vector<std::pair<std::string, std::string>> result;
+  if (LPWCH raw = GetEnvironmentStringsW(); raw != nullptr) {
+    for (const wchar_t* p = raw; *p != L'\0';) {
+      const std::wstring entry(p);
+      const std::size_t eq = entry.find(L'=');
+      if (eq != std::wstring::npos && eq > 0) {
+        std::string key, value;
+        if (wide_to_utf8(entry.substr(0, eq), key) && wide_to_utf8(entry.substr(eq + 1), value)) {
+          result.emplace_back(std::move(key), std::move(value));
+        }
+      }
+      p += entry.size() + 1;
+    }
+    FreeEnvironmentStringsW(raw);
+  }
+  return result;
+}
 
 Pump::ReadFn make_pump_reader(const Platform& platform, StreamKind kind) {
   HANDLE handle = kind == StreamKind::kStdout ? platform.stdout_read : platform.stderr_read;
@@ -192,7 +198,7 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
     return make_error(ErrorCode::kInvalidArgument, "arguments are not valid UTF-8");
   }
   bool env_ok = false;
-  auto env_block = build_environment_block(options.environment, env_ok);
+  auto env_block = build_environment_block(impl.effective_env, env_ok);
   if (!env_ok) return make_error(ErrorCode::kInvalidArgument, "environment is not valid UTF-8");
   std::wstring cwd;
   if (!options.working_directory.empty() && !utf8_to_wide(options.working_directory, cwd)) {
@@ -206,25 +212,45 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
     close_handle(stdout_read); close_handle(stdout_write);
     close_handle(stderr_read); close_handle(stderr_write);
   };
-  if (!make_pipe(&stdin_read, &stdin_write)) {
+  auto make_null = [](DWORD access, HANDLE* handle) {
+    SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
+    *handle = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, &attrs, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    return *handle != INVALID_HANDLE_VALUE;
+  };
+  if (options.ignore_stdin) {
+    if (!make_null(GENERIC_READ, &stdin_read)) {
+      const DWORD code = GetLastError(); cleanup_pipes();
+      return make_error(ErrorCode::kSpawnFailed, win32_error("CreateFile(NUL stdin) failed", code));
+    }
+  } else if (!make_pipe(&stdin_read, &stdin_write)) {
     const DWORD code = GetLastError(); cleanup_pipes();
     return make_error(ErrorCode::kSpawnFailed, win32_error("CreatePipe(stdin) failed", code));
   }
-  if (!make_pipe(&stdout_read, &stdout_write)) {
+  if (options.ignore_stdout) {
+    if (!make_null(GENERIC_WRITE, &stdout_write)) {
+      const DWORD code = GetLastError(); cleanup_pipes();
+      return make_error(ErrorCode::kSpawnFailed, win32_error("CreateFile(NUL stdout) failed", code));
+    }
+  } else if (!make_pipe(&stdout_read, &stdout_write)) {
     const DWORD code = GetLastError(); cleanup_pipes();
     return make_error(ErrorCode::kSpawnFailed, win32_error("CreatePipe(stdout) failed", code));
   }
   HANDLE child_stderr = stdout_write;
   if (!options.merge_stderr_to_stdout) {
-    if (!make_pipe(&stderr_read, &stderr_write)) {
+    if (options.ignore_stderr) {
+      if (!make_null(GENERIC_WRITE, &stderr_write)) {
+        const DWORD code = GetLastError(); cleanup_pipes();
+        return make_error(ErrorCode::kSpawnFailed, win32_error("CreateFile(NUL stderr) failed", code));
+      }
+    } else if (!make_pipe(&stderr_read, &stderr_write)) {
       const DWORD code = GetLastError(); cleanup_pipes();
       return make_error(ErrorCode::kSpawnFailed, win32_error("CreatePipe(stderr) failed", code));
     }
     child_stderr = stderr_write;
   }
   // Parent-held ends must not be inherited by the child (or later spawns).
-  SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+  if (stdin_write != nullptr) SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+  if (stdout_read != nullptr) SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
   if (stderr_read != nullptr) SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
@@ -233,9 +259,11 @@ Error platform_spawn_pipe(ProcessImpl& impl, const SpawnOptions& options) {
   startup.hStdOutput = stdout_write;
   startup.hStdError = child_stderr;
   PROCESS_INFORMATION info{};
+  DWORD creation_flags = CREATE_UNICODE_ENVIRONMENT;
+  if (options.detached.value_or(false)) creation_flags |= CREATE_NEW_PROCESS_GROUP;
   const BOOL created = CreateProcessW(
       nullptr, command_line.data(), nullptr, nullptr, TRUE,
-      CREATE_UNICODE_ENVIRONMENT, env_block.get(),
+      creation_flags, env_block.get(),
       cwd.empty() ? nullptr : cwd.c_str(), &startup, &info);
   if (!created) {
     const DWORD code = GetLastError(); cleanup_pipes();
@@ -260,7 +288,7 @@ Error platform_spawn_pty(ProcessImpl& impl, const PtyOptions& options) {
     return make_error(ErrorCode::kInvalidArgument, "arguments are not valid UTF-8");
   }
   bool env_ok = false;
-  auto env_block = build_environment_block(options.spawn.environment, env_ok);
+  auto env_block = build_environment_block(impl.effective_env, env_ok);
   if (!env_ok) return make_error(ErrorCode::kInvalidArgument, "environment is not valid UTF-8");
   std::wstring cwd;
   if (!options.spawn.working_directory.empty() && !utf8_to_wide(options.spawn.working_directory, cwd)) {
@@ -364,7 +392,7 @@ WaitResult platform_wait(ProcessImpl& impl, int timeout_ms) {
   DWORD code = 0;
   GetExitCodeProcess(impl.platform.process, &code);
   impl.reaped = true;
-  impl.exit_code = static_cast<int>(code);
+  impl.exit_code = impl.signaled ? std::nullopt : std::optional<int>(static_cast<int>(code));
   result.status = WaitStatus::kExited;
   result.exit_code = impl.exit_code;
   return result;
@@ -392,6 +420,26 @@ Error platform_terminate_tree(ProcessImpl& impl) {
   return Error{};
 }
 
+Error platform_kill_single(ProcessImpl& impl, Signal) {
+  if (impl.reaped) return Error{};
+  if (reap_if_exited(impl, 0)) return Error{};
+  if (impl.platform.process == nullptr) {
+    return make_error(ErrorCode::kTerminateFailed, "no live process handle");
+  }
+  TerminateProcess(impl.platform.process, 1);
+  if (!reap_if_exited(impl, INFINITE)) {
+    return make_error(ErrorCode::kTerminateFailed, "process did not exit after termination");
+  }
+  return Error{};
+}
+
+Error platform_cancel_graceful(ProcessImpl& impl, int grace_ms) {
+  (void)grace_ms;
+  // Windows has no graceful termination signal; cancel is forceful here
+  // (registered difference, docs/platform-differences.md).
+  return platform_terminate_tree(impl);
+}
+
 Error platform_resize_pty(ProcessImpl& impl, std::uint16_t columns, std::uint16_t rows) {
   if (impl.platform.pty == nullptr) {
     return make_error(ErrorCode::kPtyUnavailable, "no pseudo console attached");
@@ -412,6 +460,7 @@ Error platform_write_stdin(ProcessImpl& impl, std::string_view bytes) {
     DWORD written = 0;
     if (!WriteFile(handle, bytes.data() + offset, chunk, &written, nullptr)) {
       const DWORD code = GetLastError();
+      if (code == ERROR_BROKEN_PIPE) return Error{};  // child gone: drop silently
       return make_error(ErrorCode::kIoFailed, win32_error("WriteFile(stdin) failed", code));
     }
     offset += written;
